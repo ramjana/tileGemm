@@ -32,8 +32,9 @@ using WORKSIZE_ALIGNMENT_t = seq<128,128,64>;
 using block_tile_t =  seq<128, 256, 32>;
 using block_waves_t = seq<4, 1, 1>;
 using pipeline_trait_t = gemm_pipeline_traits<true, 5, 16 - 1, 1, 2, 4, 2, 2, 1, 6, 0/*k_iter_mod*/>;
+//					            start_distance,gld_slots,
 using alignments_t = seq<8, 8, 8>;
-using gld_traits_t = tuple<gld_trait<false/*gld if*/, false/*bypass LDS*/>, gld_trait<false>>;
+using gld_traits_t = tuple<gld_trait<false/*gld if*/>, gld_trait<false>>;
 
 using epilogue_t = epilogue_iterator<A_DATATYPE_t,B_DATATYPE_t,C_DATATYPE_t, block_tile_t, block_waves_t, mfma_tile_t>;
 using kernel_t = gemm_kernel<A_DATATYPE_t,

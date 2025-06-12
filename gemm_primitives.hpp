@@ -292,3 +292,330 @@ struct gld_iterator_s_r_direct_to_reg {
     static_buffer<index_t, n_issue> flags;
     static_buffer<vector_type<dtype_, n_issue * ALIGNMENT_>, N_PREFETCH> buf;
 };
+template<bool X_IS_M_, index_t M_REPEAT_, index_t N_REPEAT_, index_t K_REPEAT_, index_t K_PER_BLOCK_, typename mfma_inst_,
+            typename SLD_Y_, typename SST_Y_, typename GLD_A_, typename GLD_B_, typename GLD_BUF_CLEAR_, typename MFMA_MAPPING_FOR_SLD_,
+               typename TRAITS_>
+struct gemm_pipeline_oneside_lds {
+    // one side of A/B use LDS, the other side just direct store data into register.
+    // we use X for the side not using LDS, Y for the side using LDS.
+    // k_iter_mod means n_span  k_iters
+
+    static constexpr bool X_IS_M = X_IS_M_;
+
+    static constexpr index_t X_REPEAT = X_IS_M ? M_REPEAT_ : N_REPEAT_;
+    static constexpr index_t Y_REPEAT = X_IS_M ? N_REPEAT_ : M_REPEAT_;
+    static constexpr index_t K_REPEAT = K_REPEAT_;
+    static constexpr index_t K_PER_BLOCK = K_PER_BLOCK_;
+
+    using mfma_inst = remove_cvref_t<mfma_inst_>;
+    using SLD_Y = remove_cvref_t<SLD_Y_>;
+    using SST_Y = remove_cvref_t<SST_Y_>;
+    using GLD_X = std::conditional_t<X_IS_M, GLD_A_, GLD_B_>;
+    using GLD_Y = std::conditional_t<X_IS_M, GLD_B_, GLD_A_>;
+
+    using GLD_BUF_CLEAR = remove_cvref_t<GLD_BUF_CLEAR_>;
+    using MFMA_MAPPING_FOR_SLD = remove_cvref_t<MFMA_MAPPING_FOR_SLD_>;
+    using TRAITS = remove_cvref_t<TRAITS_>;
+    static constexpr index_t k_iter_mod = TRAITS::k_iter_mod;
+
+    char * smem;
+    index_t lds_y_offset;
+    GLD_X & gld_x;
+    GLD_Y & gld_y;
+
+    template<typename karg_>
+    static constexpr bool is_applicable(const karg_ & karg)
+    {
+        index_t k_iters = (karg.k + K_PER_BLOCK - 1) / K_PER_BLOCK;
+        return k_iter_mod == k_iters % GLD_X::N_PREFETCH;
+    }
+
+    DEVICE constexpr gemm_pipeline_oneside_lds(
+                            char * smem_,   // for y use
+                            index_t lds_y_offset_,
+                            GLD_X & gld_iter_x_,
+                            GLD_Y & gld_iter_y_) :
+                    smem(smem_),
+                    lds_y_offset(lds_y_offset_),
+                    gld_x(gld_iter_x_),
+                    gld_y(gld_iter_y_) {}
+
+    template<typename ACC_BUF_>
+    DEVICE void operator()(ACC_BUF_ & acc_buf, index_t k_iters)
+    {
+        if constexpr (TRAITS::gld_x_first) {
+            gld_x.clear_buf();
+#if !USE_C_ARRAY
+            gld_x.load(number<0>{});
+#else
+            gld_x.load(0);
+#endif
+            gld_x.move_slice_window(K_PER_BLOCK_);
+            gld_y.clear_buf();
+            gld_y(); gld_y.move_slice_window(K_PER_BLOCK_);
+        }
+        else {
+            gld_y.clear_buf();
+            gld_y(); gld_y.move_slice_window(K_PER_BLOCK_);
+            gld_x.clear_buf();
+#if !USE_C_ARRAY
+            gld_x.load(number<0>{});
+#else
+            gld_x.load(0);
+#endif
+            gld_x.move_slice_window(K_PER_BLOCK_);
+        }
+
+        index_t v_offset_y;
+        MFMA_MAPPING_FOR_SLD{}(v_offset_y);
+        auto sst_y = SST_Y{smem};
+        auto sld_y = SLD_Y{smem, v_offset_y};
+
+        clear(acc_buf);
+        if constexpr (TRAITS_::gld_x_first) global_fence(0);
+        else global_fence(gld_x.n_issue);
+        sst_y(gld_y.buf);
+        GLD_BUF_CLEAR{}(gld_x, gld_y);
+#if 1
+        // TODO: have to specialize 2 versions, due to compiler limitation
+        if constexpr (GLD_X::N_PREFETCH == 2 && k_iter_mod == 0) {
+            for(index_t i_k = 2; i_k < k_iters; i_k+= 2) {
+                gemm_(acc_buf, gld_x, number<0>{}, number<1>{}, gld_y, sld_y, sst_y, bool_const<true>{});
+                gemm_(acc_buf, gld_x, number<1>{}, number<0>{}, gld_y, sld_y, sst_y, bool_const<true>{});
+            }
+            gemm_(acc_buf, gld_x, number<0>{}, number<1>{}, gld_y, sld_y, sst_y, bool_const<true>{});
+            gemm_(acc_buf, gld_x, number<1>{}, number<0>{}, gld_y, sld_y, sst_y, bool_const<false>{});
+        }
+        if constexpr (GLD_X::N_PREFETCH == 2 && k_iter_mod == 1) {
+            for(index_t i_k = 1; i_k < k_iters; i_k+= 2) {
+                gemm_(acc_buf, gld_x, number<0>{}, number<1>{}, gld_y, sld_y, sst_y, bool_const<true>{});
+                gemm_(acc_buf, gld_x, number<1>{}, number<0>{}, gld_y, sld_y, sst_y, bool_const<true>{});
+            }
+            gemm_(acc_buf, gld_x, number<0>{}, number<1>{}, gld_y, sld_y, sst_y, bool_const<false>{});
+        }
+#else
+        index_t i_k = 1;
+        while(i_k < k_iters) {
+            gemm_(acc_buf, gld_x, number<0>{}, number<1>{}, gld_y, sld_y, sst_y, bool_const<true>{});
+            i_k++;
+            if(i_k >= k_iters) break;
+            gemm_(acc_buf, gld_x, number<1>{}, number<0>{}, gld_y, sld_y, sst_y, bool_const<true>{});
+            i_k++;
+        }
+        // tail
+        if(k_iters % 2 == 1)
+             gemm_(acc_buf, gld_x, number<0>{}, number<1>{}, gld_y, sld_y, sst_y, bool_const<false>{});
+        else
+             gemm_(acc_buf, gld_x, number<1>{}, number<0>{}, gld_y, sld_y, sst_y, bool_const<false>{});
+#endif
+    }
+
+    template<typename ACC_BUF_, index_t i_curr_x_buf, index_t i_next_x_buf, typename HOT_LOOP_ = bool_const<true>>
+    DEVICE void gemm_prio_fma(ACC_BUF_ & acc_buf, GLD_X & gld_iter_x, number<i_curr_x_buf>, number<i_next_x_buf>, GLD_Y & gld_iter_y, SLD_Y & sld_iter_y, SST_Y & sst_iter_y,
+                        HOT_LOOP_ is_hot_loop = bool_const<true>{})
+    {
+        using acc_type = typename ACC_BUF_::d1_t;
+        using acc_t = typename vector_type<acc_type, mfma_inst::num_elements_c>::type;
+        auto mfma = mfma_inst{};
+        constexpr index_t total_repeats =  K_REPEAT * X_REPEAT * Y_REPEAT;
+        constexpr_for<0, total_repeats, 1>{}([&](auto i_3d){
+            constexpr auto i_k = number<i_3d / ( X_REPEAT * Y_REPEAT)>{};
+            constexpr auto i_2d = number<i_3d % ( X_REPEAT * Y_REPEAT)>{};
+            constexpr auto i_x = number<i_2d / Y_REPEAT>{};
+            constexpr auto i_y = number<i_2d % Y_REPEAT>{};
+#if !USE_C_ARRAY
+            auto try_gld_x = [&]{ if constexpr (i_3d == 0 && is_hot_loop) gld_iter_x.load(number<i_next_x_buf>{}); };
+#else
+            auto try_gld_x = [&]{ if constexpr (i_3d == 0 && is_hot_loop) gld_iter_x.load(i_next_x_buf); };
+#endif
+            auto try_gld_y = [&]{ if constexpr (i_3d == 0 && is_hot_loop) gld_iter_y();};
+
+            if constexpr (TRAITS_::gld_x_first) { try_gld_x(); try_gld_y();}
+            else                                { try_gld_y(); try_gld_x();}
+
+            if constexpr(i_3d == 0) {
+                // it is good to self contains this barrier inside constexpr for
+                local_fence(0); wave_barrier();
+            }
+
+            // conditionally do sld
+#if !USE_C_ARRAY
+            if constexpr(i_3d == 0)      sld_iter_y.template load_all<0>();
+#else
+            if constexpr(i_3d == 0)      sld_iter_y.load_all(0);
+#endif
+
+            if constexpr(i_3d == 0 && !TRAITS_::gld_x_first) {
+                if constexpr (is_hot_loop) global_fence(gld_iter_x.n_issue + gld_iter_y.n_issue);
+                else global_fence(0);
+            }
+
+            // TODO: ugly
+            if constexpr(i_3d == 0) local_fence(0);
+
+            mfma(gld_iter_x.template get<i_x * GLD_X::issues_r + i_k, i_curr_x_buf>(), sld_iter_y.template get<i_y, i_k>(),
+                            acc_buf.template to_varray<acc_t>()[number<i_x * N_REPEAT_ + i_y>{}], bool_const<true>{});
+            if constexpr (i_3d == 0) s_setprio(number<1>{});
+            if constexpr (i_3d == total_repeats - 1) s_setprio(number<0>{});
+        });
+        if constexpr (is_hot_loop){
+            gld_iter_x.move_slice_window(K_PER_BLOCK_);
+            gld_iter_y.move_slice_window(K_PER_BLOCK_);
+            wave_barrier();
+            if constexpr (TRAITS_::gld_x_first) global_fence(0);
+            else global_fence(gld_iter_x.n_issue);
+            sst_iter_y(gld_iter_y.buf);
+            GLD_BUF_CLEAR{}(gld_iter_x, gld_iter_y);
+        }
+    }
+
+    template<typename ACC_BUF_, index_t i_curr_x_buf, index_t i_next_x_buf, typename HOT_LOOP_ = bool_const<true>>
+    DEVICE void gemm(ACC_BUF_ & acc_buf, GLD_X & gld_iter_x, number<i_curr_x_buf>, number<i_next_x_buf>, GLD_Y & gld_iter_y, SLD_Y & sld_iter_y, SST_Y & sst_iter_y,
+                        HOT_LOOP_ is_hot_loop = bool_const<true>{})
+    {
+        using acc_type = typename ACC_BUF_::d1_t;
+        using acc_t = typename vector_type<acc_type, mfma_inst::num_elements_c>::type;
+        auto mfma = mfma_inst{};
+
+        // let everything into 1 dim, easy to control the sld/gld/sst slot
+        constexpr index_t total_repeats =  K_REPEAT * X_REPEAT * Y_REPEAT;
+        constexpr auto y_x_last_gld_cnt = TRAITS_::get_waitcnt_before(TRAITS_::gld_y_mask, TRAITS_::gld_x_mask, number<total_repeats - 1>{});
+        // if last y_x is zero, means in y->x order, some of y issue will be later than x issue, hence y->x order is partial broken
+        if constexpr (y_x_last_gld_cnt == 0) {global_fence(0);}
+        constexpr_for<0, total_repeats, 1>{}([&](auto i_3d){
+            constexpr auto i_k = number<i_3d / ( X_REPEAT * Y_REPEAT)>{};
+            constexpr auto i_2d = number<i_3d % ( X_REPEAT * Y_REPEAT)>{};
+            constexpr auto i_x = number<i_2d / Y_REPEAT>{};
+            constexpr auto i_y = number<i_2d % Y_REPEAT>{};
+            constexpr auto i_next_k = number<(i_3d + 1) / ( X_REPEAT * Y_REPEAT)>{};
+            constexpr auto i_next_2d = number<(i_3d + 1) % ( X_REPEAT * Y_REPEAT)>{};
+            constexpr auto i_next_y = number<i_next_2d % Y_REPEAT>{};
+
+            constexpr auto need_sld_y_prefetch = bool_const<i_3d != total_repeats - 1>{};
+
+            constexpr auto need_gld_0 = bool_const<i_k == 0 && i_x == 0 && i_y == 0 && is_hot_loop>{};
+            constexpr auto need_gld_1 = bool_const<i_k == 0 && (i_x == X_REPEAT - 1 && i_y == Y_REPEAT - 1) && is_hot_loop>{};
+            constexpr auto need_gld_x_default = [&](){if constexpr (TRAITS_::gld_x_first) return need_gld_0; else return need_gld_1; }();
+            constexpr auto need_gld_y_default = [&](){if constexpr (TRAITS_::gld_x_first) return need_gld_1; else return need_gld_0; }();
+
+            constexpr auto need_wait_gld_sst = bool_const<(i_3d == total_repeats - TRAITS::other_slots) && is_hot_loop>{};
+
+            constexpr index_t gld_x_mask = [&]{ if constexpr (i_3d < TRAITS_::gld_x_mask.n_element)
+                                                return TRAITS_::gld_x_mask.get(i_3d); else return 0;}();
+            constexpr index_t gld_y_mask = [&]{ if constexpr (i_3d < TRAITS_::gld_y_mask.n_element)
+                                                return TRAITS_::gld_y_mask.get(i_3d); else return 0;}();
+            auto try_gld_x = [&]{
+                if constexpr (TRAITS_::use_default) { 
+		   if constexpr (need_gld_x_default) 
+#if !USE_C_ARRAY
+	           {
+                      gld_iter_x.load(number<i_next_x_buf>{});    
+		   }
+#else
+                   {   
+		      gld_iter_x.load(i_next_x_buf);    
+		   }
+#endif
+		}
+                else 
+		{ if constexpr (gld_x_mask && is_hot_loop) {
+                        constexpr auto gld_x_info = TRAITS_::decode_mask(number<gld_x_mask>{});
+#if !USE_C_ARRAY
+                        constexpr_for<0, gld_x_info.num_issues, 1>{}([&](auto i_issue){
+                            gld_iter_x.issue(number<gld_x_info.issue_id + i_issue>{}, number<i_next_x_buf>{});
+                        });
+#else
+                        for(index_t i_issue = 0; i_issue < gld_x_info.num_issues; i_issue++)
+                            gld_iter_x.issue(gld_x_info.issue_id + i_issue, i_next_x_buf);
+#endif
+                }}};
+            auto try_gld_y = [&]{
+                if constexpr (TRAITS_::use_default) { if constexpr (need_gld_y_default)
+                        {   gld_iter_y();   }}
+                else { if constexpr (gld_y_mask && is_hot_loop) {
+                        constexpr auto gld_y_info = TRAITS_::decode_mask(number<gld_y_mask>{});
+#if !USE_C_ARRAY
+                        constexpr_for<0, gld_y_info.num_issues, 1>{}([&](auto i_issue){
+                            gld_iter_y.issue(number<gld_y_info.issue_id + i_issue>{});
+                        });
+#else
+                        for(index_t i_issue = 0; i_issue < gld_y_info.num_issues; i_issue++)
+                            gld_iter_y.issue(gld_y_info.issue_id + i_issue);
+#endif
+                }}};
+
+            if constexpr (TRAITS_::gld_x_first) { try_gld_x(); try_gld_y();}
+            else                                { try_gld_y(); try_gld_x();}
+
+            if constexpr(i_3d == 0) {
+                // it is good to self contains this barrier inside constexpr for
+                local_fence(0); wave_barrier();
+#if !USE_C_ARRAY
+                sld_iter_y.template load<0, i_k, 0>();
+#else
+                sld_iter_y.load(0, i_k, 0);
+#endif
+            }
+
+            if constexpr(need_sld_y_prefetch)
+#if !USE_C_ARRAY
+                sld_iter_y.template load<i_next_y, i_next_k, (i_2d + 1) % 2>();
+#else
+                sld_iter_y.load(i_next_y, i_next_k, (i_2d + 1) % 2);
+#endif
+
+            if constexpr(i_3d == 0) {
+                // after first y issue, then wait for previous x, before entering main loop
+                if constexpr (!TRAITS_::gld_x_first && y_x_last_gld_cnt != 0) global_fence(TRAITS_::gld_y_issues_per_group);
+            }
+
+            // TODO: this may have bugs if repeat if not large (?)
+            auto local_fence_cnt = [&](){
+                if constexpr(need_sld_y_prefetch)
+                    return sld_iter_y.n_issue;
+                return index_t(0); }();
+            local_fence(local_fence_cnt);
+
+            if constexpr(need_wait_gld_sst) {
+                gld_iter_y.move_slice_window(K_PER_BLOCK_);
+                gld_iter_x.move_slice_window(K_PER_BLOCK_);
+                wave_barrier();
+                if constexpr (TRAITS_::gld_x_first) global_fence(0);
+                else global_fence(y_x_last_gld_cnt);
+                sst_iter_y(gld_iter_y.buf);
+                GLD_BUF_CLEAR{}(gld_iter_x, gld_iter_y);
+            }
+            mfma(gld_iter_x.template get<i_x * GLD_X::issues_r + i_k, i_curr_x_buf>(), sld_iter_y.template get<i_2d % 2>(),
+                            acc_buf.template to_varray<acc_t>()[number<i_x * Y_REPEAT + i_y>{}], bool_const<true>{});
+        });
+    }
+
+    template<typename ACC_BUF_, index_t i_curr_x_buf, index_t i_next_x_buf, typename HOT_LOOP_ = bool_const<true>>
+    DEVICE void gemm_(ACC_BUF_ & acc_buf, GLD_X & gld_iter_x, number<i_curr_x_buf>, number<i_next_x_buf>, GLD_Y & gld_iter_y, SLD_Y & sld_iter_y, SST_Y & sst_iter_y,
+                        HOT_LOOP_ is_hot_loop = bool_const<true>{})
+    {
+        if constexpr(TRAITS::prio_fma) 
+            gemm_prio_fma(acc_buf, gld_iter_x, number<i_curr_x_buf>{}, number<i_next_x_buf>{},  gld_iter_y, sld_iter_y, sst_iter_y, is_hot_loop);
+        else
+            gemm(acc_buf, gld_iter_x, number<i_curr_x_buf>{}, number<i_next_x_buf>{},  gld_iter_y, sld_iter_y, sst_iter_y, is_hot_loop);
+    }
+};
+
+template<bool X_IS_M_, typename GLD_A_, typename GLD_B_, index_t M_PER_BLOCK_, index_t N_PER_BLOCK_>
+struct gld_clear_oneside_lds {
+    template<index_t i_prefetch = 0>
+    DEVICE void operator()(GLD_A_ & gld_a, GLD_B_ & gld_b, number<i_prefetch> = number<0>{})
+    {
+        if constexpr (GLD_A_::USE_GLD_IF && GLD_B_::USE_GLD_IF) {
+            if constexpr (M_PER_BLOCK_ > N_PER_BLOCK_){
+                if constexpr (X_IS_M_) gld_b.clear_buf();
+                else gld_b.clear_single_buf(number<i_prefetch>{});
+            }
+            else {
+                if constexpr (X_IS_M_) gld_a.clear_single_buf(number<i_prefetch>{});
+                else gld_a.clear_buf();
+            }
+        }
+    }
+};
+
