@@ -50,9 +50,9 @@ int main(int argc,char **argv)
        gemm_k = atoi(argv[4]);
     }
 
-    int lda_m = gemm_k;
+    int lda_m = (gemm_k);
     int lda_k = 1;
-    int ldb_n = gemm_k;
+    int ldb_n = (gemm_k);
     int ldb_k = 1;
     int ldc_n = 1;
     int ldc_m = gemm_n;
@@ -66,6 +66,9 @@ int main(int argc,char **argv)
        lda_m = 1;
     }
 
+    int tensor2dSizeA; // size of A buffer
+    int tensor2dSizeB; //size of B buffer
+
     float *host_a, *host_b, *host_c;
     float16 *fp16_A, *fp16_B, *fp16_C, *devA, *devB, *devC;
 
@@ -77,6 +80,10 @@ int main(int argc,char **argv)
     fp16_B = (float16 *) malloc(ldb_n*gemm_n*(sizeof(float16)));
     fp16_C = (float16 *) malloc(ldc_m*gemm_n*(sizeof(float16)));
 
+    tensor2dSizeA = lda_m*gemm_m; //in elements
+    tensor2dSizeB = ldb_n*gemm_n; //in elements
+
+
     HIP_CALL(hipMalloc(&devA, lda_m*gemm_m*(sizeof(float16))));
     HIP_CALL(hipMalloc(&devB, ldb_n*gemm_n*(sizeof(float16))));
     HIP_CALL(hipMalloc(&devC, ldc_m*gemm_n*(sizeof(float16))));
@@ -87,7 +94,7 @@ int main(int argc,char **argv)
     printf("m:%d,n:%d,k:%d,lda:%d,ldb:%d,ldc:%d",  gemm_m, gemm_n, gemm_k, lda_m, ldb_n, ldc_m); fflush(stdout);
 
     auto invoker = gemm_invoker<kernel_t>{};
-    auto karg = invoker.make_karg(devA, devB, devC, gemm_m, gemm_n, gemm_k, lda_m, lda_k,  ldb_n, ldb_k, ldc_m,ldc_n);
+    auto karg = invoker.make_karg(devA, devB, devC, gemm_m, gemm_n, gemm_k, lda_m, lda_k,  ldb_n, ldb_k, ldc_m,ldc_n, tensor2dSizeA, tensor2dSizeB);
     bool applicable = invoker.is_applicable(karg);
     float ms = 0;
     if(applicable) ms = invoker.bench(karg);

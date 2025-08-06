@@ -23,18 +23,20 @@ using C_DATATYPE_t = float16;
 using tile_sched_t = tile_scheduler<6>;
 using BLOCKTILE_t = seq<256,128,32>;
 using WAVES_DIM_t = seq<2,2,1>;
-using mfma_tile_t = seq<32,32,16>;
-using LDS_BITWIDTH_t = seq<64,64>;
-using GDS_BITWIDTH_t = seq<128,128>;
+using mfma_tile_t = seq<32,32,8>;
+using GLD_BITWIDTH_t = seq<128,128,2>;  //#0 bitwidth  #1bitwidth  #2 coalescing_dim lanes in power of 2
+using GST_BITWIDTH_t = seq<128,128>;
+using LST_BITWIDTH_t = seq<128,128>;
+using LLD_BITWIDTH_t = seq<128,128>;
 using WORKSIZE_ALIGNMENT_t = seq<128,128,64>;
 
+using PREFETCH = seq<1,2>; //#1 Global , #2 Local
 
-using block_tile_t =  seq<128, 256, 32>;
+using block_tile_t =  seq<256, 128, 32>;
 using block_waves_t = seq<4, 1, 1>;
-using pipeline_trait_t = gemm_pipeline_traits<true, 5, 16 - 1, 1, 2, 4, 2, 2, 1, 6, 0/*k_iter_mod*/>;
-//					            start_distance,gld_slots,
 using alignments_t = seq<8, 8, 8>;
-using gld_traits_t = tuple<gld_trait<false/*gld if*/>, gld_trait<false>>;
+
+using PADDING_ = bool_const<true>;
 
 using epilogue_t = epilogue_iterator<A_DATATYPE_t,B_DATATYPE_t,C_DATATYPE_t, block_tile_t, block_waves_t, mfma_tile_t>;
 using kernel_t = gemm_kernel<A_DATATYPE_t,
@@ -43,10 +45,13 @@ using kernel_t = gemm_kernel<A_DATATYPE_t,
 			     block_tile_t,
 			     block_waves_t,
 			     mfma_tile_t,
-			     alignments_t,
+			     GLD_BITWIDTH_t,
+			     GST_BITWIDTH_t,
+			     LST_BITWIDTH_t,
+			     LLD_BITWIDTH_t,
+			     PREFETCH,
                              tile_sched_t,
-			     gld_traits_t,
-			     pipeline_trait_t,
+			     PADDING_,
 			     epilogue_t
 			     >;
 

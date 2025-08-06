@@ -57,7 +57,8 @@ struct vector_buffer{
 };
 template<typename T>
 struct packing{
-    static __host__ __device__ constexpr T pack(const float16 &i, const float16 &j);
+    static __host__ __device__ constexpr T pack(const T &i, const T &j);
+    static __host__ __device__ constexpr index_t num_elements() { return 1; }
 };
 
 template<>
@@ -69,61 +70,6 @@ struct packing<float16>{
 	static __host__ __device__ constexpr index_t num_elements() { return 2; }
 
 };
-#if 0
-template<typename T, index_t N>
-struct static_buffer {
-    T data[N];
-    DEVICE_HOST auto & get(index_t i) {return data[i]; }
-    DEVICE_HOST const auto & get(index_t i) const {return data[i]; }
-
-    DEVICE_HOST auto & operator[](index_t i) {return data[i]; }
-    DEVICE_HOST const auto & operator[](index_t i) const {return data[i]; }
-
-    template<index_t I>
-    DEVICE_HOST constexpr T& operator[](number<I>)
-    {
-        static_assert(I < N);
-        return get(I);
-    }
-
-    template<index_t I>
-    DEVICE_HOST constexpr const T& operator[](number<I>) const
-    {
-        static_assert(I < N);
-        return get(I);
-    }
-};
-
-
-template<typename T, index_t N>
-struct vector_type {
-    using data_type = T;
-    using type = T __attribute__((ext_vector_type(N)));
-    type data;
-
-    template<typename Tx>
-    DEVICE_HOST auto & as(){
-        static_assert(sizeof(T) * N % sizeof(Tx) == 0);
-        constexpr int vx = sizeof(T) * N / sizeof(Tx);
-        return reinterpret_cast<static_buffer<Tx, vx>&>(data);
-    }
-    template<typename Tx>
-    DEVICE_HOST const auto & as() const {
-        static_assert(sizeof(T) * N % sizeof(Tx) == 0);
-        constexpr int vx = sizeof(T) * N / sizeof(Tx);
-        return reinterpret_cast<const static_buffer<Tx, vx>&>(data);
-    }
-    template<typename Tx>
-    DEVICE_HOST auto & to_varray() {
-        return as<Tx>();
-    }
-
-    template<typename Tx>
-    DEVICE_HOST const auto & to_varray() const {
-        return as<Tx>();
-    }
-};
-#endif
 
 template<>
 struct packing<fp32>{
@@ -277,86 +223,176 @@ struct basememtile {
 
 };
 
-// 2d-tile in memory 
+// 2d-tile in memory tied to load instruction. 2d-tile size is same as 
 // [rowHeight,ColWidth/vecWidth,vecWidth] 
-template <typename T, index_t rowHeight, index_t colWidth, index_t vecWidth=8>
+template <typename T, index_t rowHeight, index_t colWidth>
 struct memtile{
 
 	using packed = typename packing<T>::packed;
 	using unpacked = typename packing<T>::unpacked;
 
-        static_assert((colWidth % vecWidth) == 0);
 	static_assert((colWidth & (colWidth-1)) == 0);
 
-	static constexpr index_t elementsPerLane = packing<T>::num_elements();
+	static constexpr index_t elementsPerDword = packing<T>::num_elements();
 	static constexpr index_t numberofElements = rowHeight * colWidth;
-	static constexpr index_t numRows  = numberofElements / (AMD::WAVESIZE * vecWidth);
-	using memvec_type = packed __attribute__ ((ext_vec_type(vecWidth/elementsPerLane)));
-	memvec_type data[numRows];
+	//determines number of vec registers or rows*banks(LDS)
+	static constexpr index_t numRows  = numberofElements / (AMD::WAVESIZE * elementsPerDword);
+	static constexpr index_t elements_per_lane = numRows * elementsPerDword;
+	using memvec_type = T __attribute__ ((ext_vec_type(elementsPerDword)));
+	using memvec_packedtype = packed __attribute__ ((ext_vec_type(1)));
+	using memtile_type = vector_type<T,numRows*elementsPerDword>;
+	using memtile_packedtype = vector_type<packed,numRows>;
+	memtile_type buf;
 	//access index of vector
-	__host__ __device__ memvec_type & get(index_t rowIdx) { return data[rowIdx]; }
-	__host__ __device__ constexpr const memvec_type & get(index_t rowIdx) const { return data[rowIdx]; }
+	__host__ __device__ memvec_packedtype & get(index_t rowIdx) { return at<memvec_packedtype>(rowIdx); }
+	__host__ __device__ constexpr const memvec_packedtype & get(index_t rowIdx) const { return at<memvec_packedtype>(rowIdx); }
 
+	template<typename Tx>
+        __host__ __device__ auto & at(index_t i, index_t j){
+            return as<Tx>(i).get(j);
+        }
+        template<typename Tx>
+        __host__ __device__ const auto & at(index_t i, index_t j) const {
+            return as<Tx>(i).get(j);
+        }
+
+        template <typename Tx>
+        __host__ __device__ auto & as(index_t i) {
+            static_assert(sizeof(T) * elements_per_lane % sizeof(Tx) == 0);
+	    static_assert(sizeof(Tx) <= sizeof(T) * elements_per_lane);
+            constexpr int vx = sizeof(T) * elements_per_lane / sizeof(Tx);
+            return buf.template as<Tx>()[i];
+        }
+	
+        template <typename Tx>
+        __host__ __device__ const auto & as(index_t i) const {
+            static_assert(sizeof(T) * elements_per_lane % sizeof(Tx) == 0);
+            //return reinterpret_cast<const static_buffer<Tx, vx>&>(buf);
+	    static_assert(sizeof(Tx) <= sizeof(T) * elements_per_lane);
+            constexpr int vx = sizeof(T) * elements_per_lane / sizeof(Tx);
+            return buf.template as<Tx>()[i];
+        }
+        	
+        template<typename Tx>
+        __host__ __device__  auto & to_varray() {
+            return buf.template to_varray<Tx>()[0];
+        }
+
+        template<typename Tx>
+        __host__ __device__  const auto & to_varray() const {
+            return buf.template to_varray<Tx>()[0];
+        }
 };
 
 namespace MFMA {
 
 
+
 //MFMA regtiles & LDS mem tiles data structure
 //mfma_regvec : source register for MFMA core computation
-template<typename T, typename reg_layout=layout::row, index_t TILE_DIM0=32>
+template<typename T, index_t MFMA_M=32, index_t MFMA_K=8, typename reg_layout=layout::row>
 struct mfma_regvec {
+	//FIXME support functions to get packed data structure
 	using packed = typename packing<T>::packed;
 	using unpacked = typename packing<T>::unpacked;
 
-	static constexpr int tilesize = TILE_DIM0;
-	static constexpr int total_elements = tilesize * tilesize;
-	static constexpr int num_rows = TILE_DIM0;  //inst_mfma_m
-	static constexpr int num_cols = total_elements / TILE_DIM0;  //inst_mfma_k
+	static constexpr index_t elementsPerDword = packing<T>::num_elements();
+	static constexpr index_t INST_MTILE = MFMA_M;
+	static constexpr index_t INST_KTILE = MFMA_K;
+	static constexpr index_t total_elements = MFMA_M*MFMA_K;
 
-	static constexpr int elements_per_lane = total_elements / num_rows;
-	static constexpr int packed_per_thread = elements_per_lane / packing<T>::num_elements();
-	static constexpr int registers_per_thread = packed_per_thread * sizeof(packed) / 4 ;
+	static constexpr index_t numRows = total_elements / (AMD::WAVESIZE * elementsPerDword);
+	static constexpr index_t elements_per_lane = numRows * elementsPerDword;
 
-	static constexpr int col_pack = reg_layout::row_layout ? 1 : 2;
-	static constexpr int row_pack = reg_layout::row_layout ? 2 : 1;
+	static constexpr index_t col_pack = reg_layout::row_layout ? 1 : 2;
+	static constexpr index_t row_pack = reg_layout::row_layout ? 2 : 1;
 
-	using regvec_type = packed __attribute__ ((ext_vector_type(packed_per_thread)));
+	using regbuf_type = vector_type<T,numRows*elementsPerDword>;
 
-        regvec_type data;
+        regbuf_type data;
 
-	__host__ __device__ constexpr regvec_type & get(index_t i) { return data[i]; }
-	__host__ __device__ constexpr const regvec_type & get(index_t i) const { return data[i]; }
+	//__host__ __device__ constexpr regvec_type & get(index_t i) { return data[i]; }
+	//__host__ __device__ constexpr const regvec_type & get(index_t i) const { return data[i]; }
 
+	template<typename Tx>
+        __host__ __device__ auto & at(index_t i, index_t j){
+            return as<Tx>(i).get(j);
+        }
+        template<typename Tx>
+        __host__ __device__ const auto & at(index_t i, index_t j) const {
+            return as<Tx>(i).get(j);
+        }
+        template <typename Tx>
+        __host__ __device__ auto & as(index_t i) {
+            static_assert(sizeof(T) * elements_per_lane % sizeof(Tx) == 0);
+	    static_assert(sizeof(Tx) <= sizeof(T) * elements_per_lane);
+            constexpr int vx = sizeof(T) * elements_per_lane / sizeof(Tx);
+            return data.template as<Tx>()[i];
+        }
+        template <typename Tx>
+        __host__ __device__ const auto & as(index_t i) const {
+            static_assert(sizeof(T) * elements_per_lane % sizeof(Tx) == 0);
+            //return reinterpret_cast<const static_buffer<Tx, vx>&>(buf);
+	    static_assert(sizeof(Tx) <= sizeof(T) * elements_per_lane);
+            constexpr int vx = sizeof(T) * elements_per_lane / sizeof(Tx);
+            return data.template as<Tx>()[i];
+        }
+        template<typename Tx>
+        __host__ __device__  auto & to_varray(index_t kIdx) {
+            return data.template to_varray<Tx>()[kIdx];
+        }
+        template<typename Tx>
+        __host__ __device__  const auto & to_varray(index_t kIdx) const {
+            return data.template to_varray<Tx>()[kIdx];
+        }
 };
+
+using mfma_f16_32x8_row = mfma_regvec<float16,32,8,layout::row>;
+using mfma_f16_32x16_row = mfma_regvec<float16,32,16,layout::row>;
+using mfma_f16_16x16_row = mfma_regvec<float16,16,16,layout::row>;
+using mfma_f16_16x32_row = mfma_regvec<float16,16,32,layout::row>;
+
+template <index_t, index_t> struct mfma_f16_rowsrc;
+template<> struct mfma_f16_rowsrc<32,8> {using type = mfma_f16_32x8_row;};
+template<> struct mfma_f16_rowsrc<32,16> {using type = mfma_f16_32x16_row;};
+template<> struct mfma_f16_rowsrc<16,16> {using type = mfma_f16_16x16_row;};
+template<> struct mfma_f16_rowsrc<16,32> {using type = mfma_f16_16x32_row;};
+
 //rowHeight , colHeight are multiple of MFMA instruction Tile (regvec)
-template <typename T, index_t rowHeight, index_t colWidth, index_t TILE_DIM0=32, typename rt_layout = layout::row>
+template <typename T, index_t rowHeight, index_t colWidth, typename mfma_src , typename rt_layout = layout::row>
 struct mfma_regtile {
 	using packed = typename packing<T>::packed;
 	using unpacked = typename packing<T>::unpacked;
 
-	static constexpr int tilesize = TILE_DIM0;
+	//static constexpr int tilesize = TILE_DIM0;
 	static constexpr int numRowTiles   = rowHeight;
 	static constexpr int numColTiles   = colWidth;
-	static constexpr int numRows = rowHeight * mfma_regvec<T,rt_layout,TILE_DIM0>::num_rows;
-	static constexpr int numCols = colWidth * mfma_regvec<T,rt_layout,TILE_DIM0>::num_cols;
+	static constexpr int numRows = rowHeight * mfma_src::num_rows;
+	static constexpr int numCols = rowHeight * mfma_src::num_cols;
+	static constexpr int total_elements = mfma_src::total_elements * numRowTiles * numColTiles;
+	static constexpr int lanes_per_thread = mfma_src::elements_per_thread;
+	static constexpr int packed_per_thread = mfma_src::packed_per_thread;
+	static constexpr int registers_per_thread = mfma_src::registers_per_thread * numRowTiles * numColTiles;
+	//static constexpr int numRows = rowHeight * mfma_regvec<T,rt_layout,TILE_DIM0>::num_rows;
+	//static constexpr int numCols = colWidth * mfma_regvec<T,rt_layout,TILE_DIM0>::num_cols;
 
-	static constexpr int total_elements = mfma_regvec<T,rt_layout,TILE_DIM0>::total_elements * numRowTiles * numColTiles;
-	static constexpr int lanes_per_thread = mfma_regvec<T,rt_layout>::elements_per_thread;
-	static constexpr int packed_per_thread = mfma_regvec<T,rt_layout>::packed_per_thread;
-	static constexpr int registers_per_thread = mfma_regvec<T,rt_layout,TILE_DIM0>::registers_per_thread * numRowTiles * numColTiles;
+	//static constexpr int total_elements = mfma_regvec<T,rt_layout,TILE_DIM0>::total_elements * numRowTiles * numColTiles;
+	//static constexpr int lanes_per_thread = mfma_regvec<T,rt_layout>::elements_per_thread;
+	//static constexpr int packed_per_thread = mfma_regvec<T,rt_layout>::packed_per_thread;
+	//static constexpr int registers_per_thread = mfma_regvec<T,rt_layout,TILE_DIM0>::registers_per_thread * numRowTiles * numColTiles;
 
 	using regvec_type = packed __attribute__ ((ext_vector_type(packed_per_thread)));
-	using mfmaregvec_type = mfma_regvec<T,rt_layout,TILE_DIM0>;
+	//using mfmaregvec_type = mfma_regvec<T,rt_layout,TILE_DIM0>;
+	using mfmaregvec_type = mfma_src;
 
 	mfmaregvec_type data[numRowTiles][numColTiles];
 };
 
 }
 
-template<typename reg_layout=layout::row> using rv_fp16_mfma32x32x8 = MFMA::mfma_regvec<float16,reg_layout,32>;
+template<typename reg_layout=layout::row> using rv_fp16_mfma32x32x8 = MFMA::mfma_regvec<float16,32,8,reg_layout>;
 
-template<index_t height, index_t width,typename rt_layout=layout::row> using rt_fp16_mfma_32x32x8 = MFMA::mfma_regtile<float16, height, width,32,rt_layout>;
+template<index_t height, index_t width,typename rt_layout=layout::row> using rt_fp16_mfma_32x32x8 = MFMA::mfma_regtile<float16, height, width,MFMA::mfma_f16_32x8_row,rt_layout>;
 
 template<index_t height=1, index_t width=1, typename rt_layout=layout::row> using rt_fp16_1x1  = rt_fp16_mfma_32x32x8<1,1,rt_layout>;
 template<index_t height=1, index_t width=2, typename rt_layout=layout::row> using rt_fp16_1x2  = rt_fp16_mfma_32x32x8<1,2,rt_layout>;

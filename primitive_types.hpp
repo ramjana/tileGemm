@@ -212,6 +212,36 @@ struct static_buffer {
     }
 };
 
+//NEED FIX
+template<typename T, index_t N>
+struct vector_packedtype {
+    using data_type = T;
+    using type = T __attribute__((ext_vector_type(N)));
+    type data;
+
+    template<typename Tx>
+    DEVICE_HOST auto & as(){
+        static_assert(sizeof(T) * N % sizeof(Tx) == 0);
+        constexpr int vx = sizeof(T) * N / sizeof(Tx);
+        return reinterpret_cast<static_buffer<Tx, vx>&>(data);
+    }
+    template<typename Tx>
+    DEVICE_HOST const auto & as() const {
+        static_assert(sizeof(T) * N % sizeof(Tx) == 0);
+        constexpr int vx = sizeof(T) * N / sizeof(Tx);
+        return reinterpret_cast<const static_buffer<Tx, vx>&>(data);
+    }
+    template<typename Tx>
+    DEVICE_HOST auto & to_varray() {
+        return as<Tx>();
+    }
+
+    template<typename Tx>
+    DEVICE_HOST const auto & to_varray() const {
+        return as<Tx>();
+    }
+};
+
 
 template<typename T, index_t N>
 struct vector_type {
@@ -242,7 +272,7 @@ struct vector_type {
     }
 };
 
-#include "to_seq_predef.hpp"
+//#include "to_seq_predef.hpp"
 
 namespace impl {
 
@@ -352,13 +382,10 @@ __device__ constexpr Y bit_cast(X& x)
 {
    return __builtin_bit_cast(Y,x);
 }
-//namespace MFMA {
-//	constexpr int TILE_DIM{16};
-//	constexpr int FLOPS{2048};
-//}
 
 namespace AMD {
 	constexpr index_t WAVESIZE{64};
+	constexpr index_t WAVESHIFT_FACTOR{6};
 	constexpr index_t BLOCKSIZE{256};
         __device__ __inline__ int waveid() { return threadIdx.x >> 6; }
 	__device__ __inline__ int laneid() { return threadIdx.x & 0x3f; }

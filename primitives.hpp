@@ -25,6 +25,13 @@
 #define VECTOR_TYPE_USE_REFERENCE 1
 #define USE_C_ARRAY 1
 
+#ifndef USE_INLINEASM_OFFSET_GEN
+#define USE_INLINEASM_OFFSET_GEN 1
+#endif
+
+#ifndef USE_INLINEASM_ALGO_GEN
+#define USE_INLINEASM_ALGO_GEN 1
+#endif
 
 #ifndef DSLOAD_INLINE_ASM 
 #define DSLOAD_INLINE_ASM 1
@@ -65,14 +72,14 @@ template<>
 struct BufferLoad<16>{
 	template<typename T>
 	__device__ void operator()(T & dst, dwordx4_t res/*buffer resource*/, index_t v_offset, index_t s_offset, index_t i_offset, index_t /*flag*/=0){
-		static_assert(sizeof(T) == 16);
-#ifdef BUFFERLOAD_INLINE_ASM
-		asm volatile("buffer_load_dwordx4  %0, %1, %2, %3 offen offset:%4"
+	    static_assert(sizeof(T) == 16);
+#if BUFFERLOAD_INLINE_ASM
+	    asm volatile("buffer_load_dwordx4  %0, %1, %2, %3 offen offset:%4"
 			: "+v"(dst) : "v"(v_offset), "s"(res), "s"(s_offset), "n"(i_offset) : "memory");
 #else
 
-		tmp = llvm_amdgcn_raw_buffer_load_fp32x4(res,v_offset,s_offset+i_offset,0);
-		dst = builtin_bit_cast(T,tmp);
+	    auto tmp = llvm_amdgcn_raw_buffer_load_fp32x4(res,v_offset,s_offset+i_offset,0);
+	    dst = builtin_bit_cast(T,tmp);
 #endif
 	}
 };
@@ -81,12 +88,13 @@ template<>
 struct BufferLoad<8>{
 	template<typename T>
 	__device__ void operator()(T & dst, dwordx4_t res/*buffer resource*/, index_t v_offset, index_t s_offset, index_t i_offset, index_t/*flag*/=0){
-#ifdef BUFFERLOAD_INLINE_ASM
-	     asm volatile("buffer_load_dwordx2 %0, %1, %2, %3 offen offset:%4"
+	    static_assert(sizeof(T) == 8);
+#if BUFFERLOAD_INLINE_ASM
+	    asm volatile("buffer_load_dwordx2 %0, %1, %2, %3 offen offset:%4"
 	             : "+v"(dst) : "v"(v_offset), "s"(res), "s"(s_offset), "n"(i_offset) : "memory");		    
 #else
-	     tmp = llvm_amdgcn_raw_buffer_load_fp32x2(res,v_offset, s_offset+i_offset,0)
-	     res = builtin_bit_cast(T, tmp);
+	    auto tmp = llvm_amdgcn_raw_buffer_load_fp32x2(res,v_offset, s_offset+i_offset,0);
+	    res = builtin_bit_cast(T, tmp);
 #endif
 	}
 };
@@ -98,11 +106,12 @@ template<>
 struct BufferStore<16>{
 	template<typename T>
 	__device__ void operator()(T  & src, dwordx4_t res/*buffer resource*/, index_t v_offset, index_t s_offset, index_t i_offset, index_t/*flag*/ = 0){
-#ifdef BUFFERSTORE_INLINE_ASM
-		asm volatile("buffer_store_dwordx4 %0, %1, %2, %3, offen offset:%4"
+	    static_assert(sizeof(T) == 16);
+#if  BUFFERSTORE_INLINE_ASM
+	    asm volatile("buffer_store_dwordx4 %0, %1, %2, %3, offen offset:%4"
 			: : "v"(src), "v"(v_offset), "s"(res), "s"(s_offset), "n"(i_offset) : "memory");
 #else
-		llvm_amdgcn_flat_buffer_store_fp32x4(__builtin_bit_cast(fp32x4, src),res,v_offset,s_offset+i_offset,0);
+	    llvm_amdgcn_flat_buffer_store_fp32x4(__builtin_bit_cast(fp32x4, src),res,v_offset,s_offset+i_offset,0);
 #endif
 	}
 };
@@ -111,15 +120,15 @@ template<>
 struct BufferStore<8>{
 	template<typename T>
 	__device__ void operator()(T & src, dwordx4_t res/*buffer resource*/, index_t v_offset, index_t s_offset, index_t i_offset, index_t/*flag*/ = 0){
-#ifdef BUFFERSTORE_INLINE_ASM
-		asm volatile("buffer_store_dwordx2 %0, %1, %2, %3, offen offset:%4"
+	    static_assert(sizeof(T) == 8);
+#if  BUFFERSTORE_INLINE_ASM
+	    asm volatile("buffer_store_dwordx2 %0, %1, %2, %3, offen offset:%4"
 			: : "v"(src), "v"(v_offset), "s"(res), "s"(s_offset), "n"(i_offset) : "memory");
 #else
-		llvm_amdgcn_flat_buffer_store_fp32x2(__builtin_bit_cast(fp32x2,src),res,v_offset,s_offset+i_offset,0);
+	    llvm_amdgcn_flat_buffer_store_fp32x2(__builtin_bit_cast(fp32x2,src),res,v_offset,s_offset+i_offset,0);
 #endif
 	}
 };
-
 
 template<index_t bitwidth>
 struct ds_read;
@@ -128,7 +137,7 @@ template<>
 struct ds_read<16>{
 	template<typename T>
 	__device__ void operator()(void * smem, T & dst, index_t v_offset, index_t i_offset){
-#ifdef DSLOAD_INLINE_ASM
+#if DSLOAD_INLINE_ASM
 	        asm volatile("ds_read_b128 %0, %1 offset:%2"
 			: "=v"(dst) : "v"(v_offset), "n"(i_offset), "r"(smem)  : "memory");
 #else
@@ -141,7 +150,7 @@ template<>
 struct ds_read<8>{
 	template <typename T>
 	__device__ void operator()(void *smem, T & dst, index_t v_offset, index_t i_offset){
-#ifdef DSLOAD_INLINE_ASM
+#if DSLOAD_INLINE_ASM
 		asm volatile("ds_read_b64 %0, %1, offset:%2"
 			: "=v"(dst) : "v"(v_offset), "n"(i_offset), "r"(smem) : "memory");
 #else
@@ -157,7 +166,7 @@ template<>
 struct ds_write<16>{
 	template <typename T>
 	__device__ void operator()(void *smem, T src, index_t v_offset, index_t i_offset){
-#ifdef DSSTORE_INLINE_ASM
+#if DSSTORE_INLINE_ASM
 		asm volatile("ds_write_b128 %1, %2, offset:%3"
 			: "=r" (smem) : "v"(v_offset), "v"(src), "n"(i_offset) : "memory");
 #else
@@ -170,7 +179,7 @@ template<>
 struct ds_write<8>{
 	template <typename T>
 	__device__ void operator()(void *smem, T src, index_t v_offset, index_t i_offset){
-#ifdef DSSTORE_INLINE_ASM
+#if DSSTORE_INLINE_ASM
 		asm volatile("ds_write_b64  %1, %2 offset:%3"
 			: "=r" (smem) : "v"(v_offset) , "v"(src), "n"(i_offset));
 #else
@@ -183,7 +192,7 @@ template<>
 struct ds_write<4>{
 	template <typename T>
 	__device__ void operator()(void *smem, T src, index_t v_offset, index_t i_offset){
-#ifdef DSSTORE_INLINE_ASM
+#if DSSTORE_INLINE_ASM
 		asm volatile("ds_write_b32  %1, %2 offset:%3"
 			: "=r" (smem) : "v"(v_offset) , "v"(src), "n"(i_offset));
 #else
@@ -316,6 +325,7 @@ template<
 	index_t src_b,
 	index_t src_c,
 	index_t wavesize_,
+        index_t latency_,
 	typename inst_func_>
 struct mfma_inst {
 
@@ -336,11 +346,19 @@ struct mfma_inst {
 	static constexpr index_t num_elements_b = num_regs_b * (4/sizeof(btype));
 	static constexpr index_t num_elements_c = num_regs_c * (4/sizeof(ctype));
 
+	static constexpr index_t inst_latency = latency_;
+	static constexpr index_t issue_latency = 4;
+
 	static constexpr index_t c_per_group = 4;  // contiguous register for C along one dim
         static_assert(num_elements_c % c_per_group == 0);
         static constexpr index_t groups = num_elements_c / c_per_group;
         static constexpr index_t rows_per_group = (wavesize_ / n) * c_per_group;
 
+	//FIXME define for each type
+	//using packed = typename packing<atype>::packed;
+	//using rega_tile = typename vector_packedtype<packed, num_elements_a/2>::type;
+	//using regb_tile = typename vector_packedtype<packed, num_elements_b/2>::type;
+	//using acc_tile  = typename vector_type<ctype, num_elements_c>::type;
 	using rega_tile = typename vector_type<atype, num_elements_a>::type;
 	using regb_tile = typename vector_type<btype, num_elements_b>::type;
 	using acc_tile  = typename vector_type<ctype, num_elements_c>::type;
@@ -373,16 +391,32 @@ struct mfma_inst {
 //clang-format off
 //
 
-using mfma_f32_32x32x8_f16 = mfma_inst<float16,float16,float,32,32,8,1,2,2,16,64,mfma_op::mfma_f32_32x32x8fp16>;
-using mfma_f32_16x16x16_f16 = mfma_inst<float16,float16,float,16,16,16,1,2,2,4,64,mfma_op::mfma_f32_16x16x16fp16>;
-using mfma_f32_32x32x16_f16 = mfma_inst<float16,float16,float,32,32,16,1,4,4,16,64,mfma_op::mfma_f32_32x32x16fp16>;
-using mfma_f32_16x16x32_f16 = mfma_inst<float16,float16,float,16,16,32,1,4,4,4,64,mfma_op::mfma_f32_16x16x32fp16>;
+using mfma_f32_32x32x8_f16 = mfma_inst<float16,float16,float,32,32,8,1,2,2,16,64,32,mfma_op::mfma_f32_32x32x8fp16>;
+using mfma_f32_16x16x16_f16 = mfma_inst<float16,float16,float,16,16,16,1,2,2,4,64,16,mfma_op::mfma_f32_16x16x16fp16>;
+using mfma_f32_32x32x16_f16 = mfma_inst<float16,float16,float,32,32,16,1,4,4,16,64,64,mfma_op::mfma_f32_32x32x16fp16>;
+using mfma_f32_16x16x32_f16 = mfma_inst<float16,float16,float,16,16,32,1,4,4,4,64,32,mfma_op::mfma_f32_16x16x32fp16>;
 
 template<typename, typename, typename, index_t, index_t, index_t> struct mfma_sel;
-template<>struct mfma_sel<float16, float16, float, 32,32,8> {using type = mfma_f32_32x32x8_f16;};
-template<>struct mfma_sel<float16, float16, float, 32,32,16> {using type = mfma_f32_32x32x16_f16; };
-template<>struct mfma_sel<float16, float16, float, 16,16,16> {using type = mfma_f32_16x16x16_f16; };
-template<>struct mfma_sel<float16, float16, float, 16,16,32> {using type = mfma_f32_16x16x32_f16; };
+template<>struct mfma_sel<float16, float16, float, 32,32,8> {
+	using type = mfma_f32_32x32x8_f16; 
+	static constexpr index_t MFMAM_SHIFT_FACTOR=5;
+	static constexpr index_t MFMAK_SHIFT_FACTOR=2;
+};
+template<>struct mfma_sel<float16, float16, float, 32,32,16> {
+	using type = mfma_f32_32x32x16_f16;
+	static constexpr index_t MFMAM_SHIFT_FACTOR=5;
+	static constexpr index_t MFMAK_SHIFT_FACTOR=3;
+};
+template<>struct mfma_sel<float16, float16, float, 16,16,16> {
+	using type = mfma_f32_16x16x16_f16;
+	static constexpr index_t MFMAM_SHIFT_FACTOR=4;
+	static constexpr index_t MFMAK_SHIFT_FACTOR=2;
+};
+template<>struct mfma_sel<float16, float16, float, 16,16,32> {
+	using type = mfma_f32_16x16x32_f16;
+	static constexpr index_t MFMAM_SHIFT_FACTOR=4;
+	static constexpr index_t MFMAK_SHIFT_FACTOR=3;
+};
 
 template<typename T, index_t N, bool disable_inline_asm = false>
 constexpr void clear(vector_type<T, N> & vec, bool_const<disable_inline_asm> = bool_const<false>{})
