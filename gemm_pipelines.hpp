@@ -58,6 +58,7 @@ struct gemm_pipeline_experimental {
     static constexpr auto DSLOAD_CYCLES = 8;
     //calculate #mfmas for next loop LR
     //based on issue latency (not optimal)
+    static constexpr auto num_xdls = N_REPEAT_*M_REPEAT_;
     static constexpr auto numMFMAForLR =  ((num_lloads_a + num_lloads_b)/numLRPerMFMA);
     static constexpr auto tailLR = ((num_lloads_a + num_lloads_b) % numLRPerMFMA == 0) ? 0 : 1;
     static constexpr auto LDSLatencyMFMA = (LDS_LATENCY / mfma_inst::inst_latency);  // + 1;  add +1 for mfma_32_32
@@ -74,6 +75,7 @@ struct gemm_pipeline_experimental {
 
     static constexpr auto numMFMAForNextLoopLR = (numMFMAForNextLoopLR_Issue > numMFMAForNextLoopLR_BW) ? numMFMAForNextLoopLR_Issue : numMFMAForNextLoopLR_BW;
     static constexpr auto numMFMAForLw = num_lstores_a + num_lstores_b;
+    static constexpr auto numMFMAForGR = num_gloads_a + num_gloads_b;
 
     static constexpr auto numMFMAdssync_nextPR = numMFMAForNextLoopLR + numMFMAForLw + 3; //s_barrier + space between sync and ds_write
     static constexpr auto numItersRequired = (numMFMAdssync_nextPR/numMFMAPerIter);
@@ -90,6 +92,13 @@ struct gemm_pipeline_experimental {
     static constexpr auto spacebetweenLwEndandBarrier = 1; //make this template parameter 
     static constexpr auto lwEndMfmaIdx = barrierMfmaIdx - spacebetweenLwEndandBarrier;
     static constexpr auto lwStartMfmaIdx = (lwEndMfmaIdx - numMFMAForLw) < 0 ? 0 : (lwEndMfmaIdx - numMFMAForLw);
+
+    static constexpr auto lwgrStartMfmaIdx = (lwEndMfmaIdx - (numMFMAForLw+numMFMAForGR)) < 0 ? 0 : (lwEndMfmaIdx - (numMFMAForLw+numMFMAForGR));
+
+    static constexpr auto LrPrEndUidx = (PrefetchIters -2); //Next UIter is accounted in last KIter
+
+    static constexpr auto lwgr_StartUidx = (NUM_GR_PREFETCHES_ > 1) ? lwgrStartMfmaIdx/num_xdls : lwStartMfmaIdx / num_xdls;
+    
  
 
     char * smem;
@@ -168,7 +177,7 @@ struct gemm_pipeline_experimental {
         using acc_t = typename vector_type<acc_type, mfma_inst::num_elements_c>::type;
 	using dtype_a = typename GLD_A::dtype;
 	using dtype_b = typename GLD_B::dtype;
-	static constexpr auto num_xdls = N_REPEAT_*M_REPEAT_;
+	//static constexpr auto num_xdls = N_REPEAT_*M_REPEAT_;
 	static constexpr auto num_glds = num_gloads_a + num_gloads_b;
         static constexpr auto uInc   = (num_glds > num_xdls) ? 2 : 1;
 
@@ -181,19 +190,26 @@ struct gemm_pipeline_experimental {
 	//single global prefetch
 	constexpr_for<0, LoopIters, uInc>{}([&](auto uIdx){
 	     if constexpr(uIdx == 0) {
-	         //FIXME:: (Uidx+1)*NUM_PREFETCHE_ >= LoopIters -> gemm_iter_xdl_gr (need this template)
-	         //FIXME:: (Uidx+1)*NUM_PREFETCHE_ >= LoopIters && LDS_BUFFER=1 -> gemm_iter_xdl (need this template)
-	         //gemm_iter01(acc_buf, gld_iter_a, gld_iter_b, sld_iter_a, sld_iter_b);
-	         gemm_iter_xdl_lr_gr<ACC_BUF_,0>(acc_buf, gld_iter_a, gld_iter_b, sld_iter_a, sld_iter_b);
-             }
-             else if constexpr ((uIdx+1)*NUM_LR_PREFETCHES_< LoopIters){
+	         if (NUM_GR_PREFETCHES_ ==1) {
+	             gemm_iter_xdl_lr_gr<ACC_BUF_,0>(acc_buf, gld_iter_a, gld_iter_b, sld_iter_a, sld_iter_b);
+                 }
+		 else {
+	             gemm_iter_xdl_lr<ACC_BUF_,0>(acc_buf, sld_iter_a, sld_iter_b);
+		}
+	     }
+             else if constexpr (uIdx <= LrPrEndUidx){
 		 gemm_iter_xdl_lr<ACC_BUF_,uIdx>(acc_buf,sld_iter_a,sld_iter_b);
 	     }
-	     else if constexpr (uIdx < (LoopIters - NUM_LR_PREFETCHES_)) { 
+	     else if constexpr (uIdx < lwgr_StartUidx) { 
 		 gemm_iter_xdl<ACC_BUF_,uIdx,1>(acc_buf,sld_iter_a,sld_iter_b);
              }
 	     else {
-	         gemm_iter_lw_sync_lr_xdl<ACC_BUF_,uIdx,(LoopIters-(numItersRequired + tailAddend))>(acc_buf,gld_iter_a,gld_iter_b,sld_iter_a,sld_iter_b,sst_iter_a,sst_iter_b);
+	         if (NUM_GR_PREFETCHES_ ==1) {
+	             gemm_iter_lw_sync_lr_xdl<ACC_BUF_,uIdx,(LoopIters-(numItersRequired + tailAddend))>(acc_buf,gld_iter_a,gld_iter_b,sld_iter_a,sld_iter_b,sst_iter_a,sst_iter_b);
+		 }
+		 else {
+	             gemm_iter_lw_gr_sync_lr_xdl<ACC_BUF_,uIdx,(LoopIters-(numItersRequired + tailAddend))>(acc_buf,gld_iter_a,gld_iter_b,sld_iter_a,sld_iter_b,sst_iter_a,sst_iter_b);
+		 }
 	     }
 	});
     }
@@ -205,7 +221,7 @@ struct gemm_pipeline_experimental {
         using acc_t = typename vector_type<acc_type, mfma_inst::num_elements_c>::type;
 	using dtype_a = typename GLD_A::dtype;
 	using dtype_b = typename GLD_B::dtype;
-	static constexpr auto num_xdls = N_REPEAT_*M_REPEAT_;
+	//static constexpr auto num_xdls = N_REPEAT_*M_REPEAT_;
 	static constexpr auto num_glds = num_gloads_a + num_gloads_b;
 
 	//number of iters per Read 
@@ -240,7 +256,7 @@ struct gemm_pipeline_experimental {
 	constexpr auto recd_lrd_b = ((uIdx/dsload_kpack_lane) + 1)*num_lloads_b;
 	constexpr auto issued_lrd = issued_lrd_a+issued_lrd_b;
 	constexpr auto recd_lrd = recd_lrd_a+recd_lrd_b;
-	constexpr auto num_xdls = N_REPEAT_*M_REPEAT_;
+	//constexpr auto num_xdls = N_REPEAT_*M_REPEAT_;
         __builtin_amdgcn_sched_barrier(0);
 	local_fence(issued_lrd - recd_lrd);
 	gld_a.prefetch();
@@ -266,7 +282,7 @@ struct gemm_pipeline_experimental {
         using acc_type = typename ACC_BUF_::data_type;
         using acc_t = typename vector_type<acc_type, mfma_inst::num_elements_c>::type;
 	using ld_tile_type = typename SLD_A::ld_tile_type;
-	constexpr auto num_xdls = N_REPEAT_*M_REPEAT_;
+	//constexpr auto num_xdls = N_REPEAT_*M_REPEAT_;
 	constexpr auto num_glds = num_gloads_a + num_gloads_b;
 	constexpr auto num_llds = num_lloads_a + num_lloads_b;
 	constexpr auto numIters = (num_glds > num_xdls) ? num_glds : num_xdls;
@@ -396,7 +412,7 @@ struct gemm_pipeline_experimental {
  
         using acc_type = typename ACC_BUF_::data_type;
         using acc_t = typename vector_type<acc_type, mfma_inst::num_elements_c>::type;
-	constexpr auto num_xdls = N_REPEAT_*M_REPEAT_*2;
+	//constexpr auto num_xdls = N_REPEAT_*M_REPEAT_*2;
 	constexpr auto num_glds = num_gloads_a + num_gloads_b;
 	constexpr auto num_llds = num_lloads_a + num_lloads_b;
 
@@ -444,7 +460,7 @@ struct gemm_pipeline_experimental {
  
         using acc_type = typename ACC_BUF_::data_type;
         using acc_t = typename vector_type<acc_type, mfma_inst::num_elements_c>::type;
-	constexpr auto num_xdls = N_REPEAT_*M_REPEAT_;
+	//constexpr auto num_xdls = N_REPEAT_*M_REPEAT_;
 
         __builtin_amdgcn_sched_barrier(0);
 	constexpr_for<0,numIters,1>{}([&](auto iterX){
@@ -475,7 +491,7 @@ struct gemm_pipeline_experimental {
  
         using acc_type = typename ACC_BUF_::data_type;
         using acc_t = typename vector_type<acc_type, mfma_inst::num_elements_c>::type;
-	constexpr auto num_xdls = N_REPEAT_*M_REPEAT_;
+	//constexpr auto num_xdls = N_REPEAT_*M_REPEAT_;
 	constexpr auto max_iters = (uIdx+1) > PrefetchIters ? PrefetchIters : (uIdx+1);
 	constexpr auto issued_lrd_a = ((max_iters*NUM_LR_PREFETCHES_)/dsload_kpack_lane)*num_lloads_a;
 	constexpr auto issued_lrd_b = ((max_iters*NUM_LR_PREFETCHES_)/dsload_kpack_lane)*num_lloads_b;
@@ -502,7 +518,7 @@ struct gemm_pipeline_experimental {
  
         using acc_type = typename ACC_BUF_::data_type;
         using acc_t = typename vector_type<acc_type, mfma_inst::num_elements_c>::type;
-	constexpr auto num_xdls = N_REPEAT_*M_REPEAT_;
+	//constexpr auto num_xdls = N_REPEAT_*M_REPEAT_;
 	constexpr auto num_llds = num_lloads_a + num_lloads_b;
 	constexpr auto numMFMAForLRA = (num_lloads_a / numLRPerMFMA) + 1;
 	constexpr auto numMFMAForLRB = (num_lloads_b / numLRPerMFMA) + 1;
@@ -574,7 +590,7 @@ struct gemm_pipeline_experimental {
  
         using acc_type = typename ACC_BUF_::data_type;
         using acc_t = typename vector_type<acc_type, mfma_inst::num_elements_c>::type;
-	constexpr auto num_xdls = N_REPEAT_*M_REPEAT_;
+	//constexpr auto num_xdls = N_REPEAT_*M_REPEAT_;
 	//number of stores based on pipeline store bit_vecwidth 
 	//support gld == sst
 	constexpr auto num_lsts = num_lstores_a + num_lstores_b;
@@ -680,6 +696,101 @@ struct gemm_pipeline_experimental {
         });
         __builtin_amdgcn_sched_barrier(0);
     }
+    template<typename ACC_BUF_, index_t uIdx, index_t startIdx>
+    DEVICE void gemm_iter_lw_gr_sync_lr_xdl(ACC_BUF_ & acc_buf, GLD_A & gld_iter_a, GLD_B & gld_iter_b, SLD_A & sld_iter_a, SLD_B & sld_iter_b, SST_A & sst_iter_a, SST_B & sst_iter_b)
+    {
+        auto mfma = mfma_inst{};
+ 
+        using acc_type = typename ACC_BUF_::data_type;
+        using acc_t = typename vector_type<acc_type, mfma_inst::num_elements_c>::type;
+	constexpr auto num_lsts = num_lstores_a + num_lstores_b;
+	constexpr auto num_llds = num_lloads_a + num_lloads_b;
+
+        __builtin_amdgcn_sched_barrier(0);
+
+	//body of buffer_load&ds_write
+	constexpr_for<0,1,1>{}([&](auto iterX){
+	    constexpr auto max_iters = (uIdx+1) > PrefetchIters ? PrefetchIters : (uIdx+1);
+	    constexpr auto issued_lrd_a = ((max_iters*NUM_LR_PREFETCHES_)/dsload_kpack_lane)*num_lloads_a;
+	    constexpr auto issued_lrd_b = ((max_iters*NUM_LR_PREFETCHES_)/dsload_kpack_lane)*num_lloads_b;
+	    constexpr auto recd_lrd_a = ((uIdx/dsload_kpack_lane) + 1)*num_lloads_a;
+	    constexpr auto recd_lrd_b = ((uIdx/dsload_kpack_lane) + 1)*num_lloads_b;
+	    constexpr auto issued_lrd = issued_lrd_a+issued_lrd_b;
+	    constexpr auto recd_lrd = recd_lrd_a+recd_lrd_b;
+	    if (startIdx == uIdx) {
+	        local_fence(issued_lrd - recd_lrd);
+	    }
+	    else {
+	        //FIXME: equation requires num_xdls-(lwStartMfmaIdx - (startIdx+1)*num_xdls)
+		//calculate number of WRITES issued in every Uidx iteration
+	        local_fence(num_lsts);
+	    }
+	    constexpr_for<0, num_xdls, 1>{}([&](auto xdlIdx){
+	        constexpr auto mIdx = xdlIdx % M_REPEAT_;
+	        constexpr auto nIdx = xdlIdx / M_REPEAT_;
+	        constexpr auto kIdx = uIdx;
+		constexpr auto Idx  = xdlIdx + (uIdx - startIdx)*num_xdls;
+
+
+                auto issue_lw_gr_a = [&] { 
+	            if constexpr (Idx >= lwgrStartMfmaIdx && Idx < (lwStartMfmaIdx + num_lstores_a + num_gloads_a)) {
+		        if ((Idx-lwgrStartMfmaIdx)%2 == 0) {
+		            global_fence((num_gloads_a + num_gloads_b) -1);
+		            //sst_iter_a.template write<st_tile_type>(gld_a.template get<(Idx-lwStartMfmaIdx)>(),(Idx-lwStartMfmaIdx),0); //i_offset =chnages when store bit_vecwidth != gld bit_vecwidth 
+		            sst_iter_a.template write<>(gld_a.data_buf[Idx-lwStartMfmaIdx],(Idx-lwStartMfmaIdx),0); //i_offset =chnages when store bit_vecwidth != gld bit_vecwidth 
+														      }
+			else {
+	                   gld_iter_a.load((Idx-lwgrStartMfmaIdx)/2);
+			}
+		    }
+	        };
+
+                auto issue_lw_gr_b = [&] { 
+	            if constexpr (Idx >= (lwStartMfmaIdx + num_lstores_a+num_gloads_a) && Idx < (lwStartMfmaIdx + num_lstores_a + num_lstores_b + num_gloads_a + num_gloads_b)) {
+			if ((Idx-(lwgrStartMfmaIdx+num_lstores_a+num_gloads_a))%2 == 0) {
+		            global_fence((num_gloads_a + num_gloads_b) -1);
+		            sst_iter_b.template write<>(gld_b.data_buf[Idx-(num_lstores_a+num_gloads_a+lwStartMfmaIdx)],(Idx-(lwStartMfmaIdx+num_gloads_a + num_lstores_a)),0); //i_offset =chnages when store bit_vecwidth != gld bit_vecwidth 
+														      }
+			else {
+	                   gld_iter_b.load((Idx-(lwgrStartMfmaIdx+num_lstores_a+num_gloads_a))/2);
+		        }
+		    }
+	        };
+
+		auto dsstore_fence = [&] {
+		    if constexpr (Idx == lwEndMfmaIdx) { local_fence(0); }
+		};
+
+		auto sync_fence = [&] {
+		    if constexpr (Idx == barrierMfmaIdx) { __builtin_amdgcn_s_barrier(); }
+		};
+
+                auto issue_lr = [&] {
+	            if constexpr (Idx >= NextLoopLRStartIdx && Idx < (num_llds + NextLoopLRStartIdx)) {
+			auto constexpr LRmIdx = (Idx - NextLoopLRStartIdx)*numLRPerMFMA; 
+                        constexpr_for<0,numLRPerMFMA,1>{}([&](auto lrIter){
+			    if constexpr ((LRmIdx+lrIter) < num_lloads_a) {
+		                sld_iter_a.template read<ld_tile_type>((LRmIdx+lrIter),0); 
+			    }
+			    else if constexpr ((LRmIdx+lrIter) < (num_lloads_a + num_lloads_b)) {
+		                sld_iter_b.template read<ld_tile_type>((LRmIdx+lrIter)-num_lloads_a,0); 
+		            }
+		        });
+		    }
+	        };
+	        if constexpr (xdlIdx < num_xdls){
+	            mfma(sld_iter_a.template get<mIdx>(kIdx), sld_iter_b.template get<nIdx>(kIdx), acc_buf.template to_varray<acc_t>()[nIdx*M_REPEAT_+mIdx], bool_const<true>{});
+	        }
+			
+		issue_lw_gr_a();
+		issue_lw_gr_b();
+		dsstore_fence();
+		sync_fence();
+		issue_lr();
+            });
+        });
+    }
+
 /*
     template<typename ACC_BUF_, index_t num_iters>
     DEVICE void gemm_iter_lw_gr_sync_lr_xdl(index_t kIdx, ACC_BUF_ & acc_buf, GLD_A & gld_iter_a, GLD_B & gld_iter_b, SLD_A & sld_iter_a, SLD_B & sld_iter_b, SST_A & sst_iter_a, SST_B & sst_iter_b)
@@ -688,56 +799,6 @@ struct gemm_pipeline_experimental {
  
         using acc_type = typename ACC_BUF_::data_type;
         using acc_t = typename vector_type<acc_type, mfma_inst::num_elements_c>::type;
-	constexpr auto num_xdls = N_REPEAT_*M_REPEAT_*num_iters;
-	constexpr auto num_lsts = num_lstores_a + num_lstores_b;
-	constexpr auto num_glds = num_gloads_a + num_gloads_b;;
-	constexpr auto num_llds = num_lloads_a + num_lloads_b;
-
-	constexpr auto MFMA_32_CYCLES = 32;
-	constexpr auto MFMA_16_CYCLES = 16;
-	constexpr auto BUFFERLOAD_CYCLES = 16;
-	constexpr auto DSLOAD_CYCLES = 8;
-	constexpr auto DSSTORE_CYCLES = ds_writecycles<DSSTORE_WIDTH>();
-
-	constexpr auto numMFMAperIter = N_REPEAT_*M_REPEAT_;
-
-	//calculate #mfmas for next loop LR
-	//based on issue latency (not optimal)
-	constexpr numMFMAForLR =  (num_llds/numLRPerMFMA) + ((num_llds % numLRPerMFMA == )
-	constexpr tailLR = (num_llds % numLRPerMFMA == 0) ? 0 : 1
-	constexpr LDSLatencyMFMA = (LDS_LATENCY / mfma_inst::inst_latency);  // + 1;  add +1 for mfma_32_32
-	constexpr numMFMAForNextLoopLR_Issue = numMFMAForLR+tailLR+LDSLatencyMFMA;
-
-	//based on LDS BW calculation (optimal)
-	//FIXME: Use NUM_PREFETCHES =1 for nextLoopPrefetch to give more cycles to global load+ds_write
-	//FIXME:: 4=num_waves pass BLOCKSIZE or derived num_waves
-	constexpr tileA_bytes= M_REPEAT*mfma_inst::m*NUM_PREFETCHES*mfma_inst::k*dtype_a*4;
-	constexpr tileB_bytes = N_REPEAT*mfma_inst::m*NUM_PREFETCHES*mfma_inst::k*dtype_b*4;
-	constexpr numMFMAForNextLoopLR_BW = (tileA_bytes+tileA_bytes)/LDS_BWIDTH * mfma_inst::inst_latency) + LDSLatencyMFMA;
-
-	constexpr numMFMAForNextLoopLR = (numMFMAForNextLoopLR_Issue > numMFMAForNextLoopLR_BW) ? numMFMAForNextLoopLR_Issue : numMFMAForNextLoopLR_BW;
-
-	// work backwards fron next loop LR - s_barrier - ds_writes - current LR(if any)
-	// add 1 mfma cycles between s_barrier and ds_writes  , s_barrier and next LR
-	constexpr NextLoopLRStartIdx  = numMfmaPerIter*num_iters - self.numMfmaForNextLoopLR;
-	constexpr barrierMfmaIdx = NextLoopLRStartIdx - 1; //preferably 2 
-        constexpr spacebetweenLwEndandBarrier = 1; //make this template parameter 
-        constexpr lwEndMfmaIdx = barrierMfmaIdx - spacebetweenLwEndandBarrier;
-	constexpr lwStartMfmaIdx = (lwEndMfmaIdx - numMFMAForLw) < 0 ? 0 : (lwEndMfmaIdx - numMFMAForLw);
- 
-
-	//first version of pipeline modeling based on architecture parameters
-	//bring in more analytical model to pipeline
-	//constexpr auto tail_xdl = (N_REPEAT_*M_REPEAT_)/2;  //this can be deduced from BW requirement for LDS prefetch
-							    //for now lets keep half of XDL of single iteration for prefetch cycles (latency + payload/BW)
-	//constexpr auto head_xdl = (num_xdls - (num_lsts+num_glds+tail_xdl)); // number of XDLS before
-									     // write and bufferload pipeling starts
-        //constexpr auto body_xdl = (num_xdls - (head_xdl+tail_xdl));
-
-	//constexpr auto gld_write_ratio = (num_lsts/num_glds);
-	//constexpr auto st_gld_factor_a = (gld_write_ratio + 1 + 2);
-	//FIXME fix this equation for b store&buffer_load
-	//constexpr auto st_gld_factor_b = (num_lstores_a + num_gloads_a + st_gld_factor_a);
 
         __builtin_amdgcn_sched_barrier(0);
 

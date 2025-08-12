@@ -311,9 +311,6 @@ struct mfma_regvec {
 
         regbuf_type data;
 
-	//__host__ __device__ constexpr regvec_type & get(index_t i) { return data[i]; }
-	//__host__ __device__ constexpr const regvec_type & get(index_t i) const { return data[i]; }
-
 	template<typename Tx>
         __host__ __device__ auto & at(index_t i, index_t j){
             return as<Tx>(i).get(j);
@@ -358,45 +355,60 @@ template<> struct mfma_f16_rowsrc<32,16> {using type = mfma_f16_32x16_row;};
 template<> struct mfma_f16_rowsrc<16,16> {using type = mfma_f16_16x16_row;};
 template<> struct mfma_f16_rowsrc<16,32> {using type = mfma_f16_16x32_row;};
 
-//rowHeight , colHeight are multiple of MFMA instruction Tile (regvec)
+//data structure for Wavetile[num_prefetches,MtilexMfma_K]
 template <typename T, index_t rowHeight, index_t colWidth, typename mfma_src , typename rt_layout = layout::row>
-struct mfma_regtile {
+struct mfma_srctile {
 	using packed = typename packing<T>::packed;
 	using unpacked = typename packing<T>::unpacked;
 
-	//static constexpr int tilesize = TILE_DIM0;
 	static constexpr int numRowTiles   = rowHeight;
-	static constexpr int numColTiles   = colWidth;
-	static constexpr int numRows = rowHeight * mfma_src::num_rows;
-	static constexpr int numCols = rowHeight * mfma_src::num_cols;
+	static constexpr int numColTiles   = colWidth/mfma_src::num_cols;
 	static constexpr int total_elements = mfma_src::total_elements * numRowTiles * numColTiles;
-	static constexpr int lanes_per_thread = mfma_src::elements_per_thread;
-	static constexpr int packed_per_thread = mfma_src::packed_per_thread;
-	static constexpr int registers_per_thread = mfma_src::registers_per_thread * numRowTiles * numColTiles;
-	//static constexpr int numRows = rowHeight * mfma_regvec<T,rt_layout,TILE_DIM0>::num_rows;
-	//static constexpr int numCols = colWidth * mfma_regvec<T,rt_layout,TILE_DIM0>::num_cols;
-
-	//static constexpr int total_elements = mfma_regvec<T,rt_layout,TILE_DIM0>::total_elements * numRowTiles * numColTiles;
-	//static constexpr int lanes_per_thread = mfma_regvec<T,rt_layout>::elements_per_thread;
-	//static constexpr int packed_per_thread = mfma_regvec<T,rt_layout>::packed_per_thread;
-	//static constexpr int registers_per_thread = mfma_regvec<T,rt_layout,TILE_DIM0>::registers_per_thread * numRowTiles * numColTiles;
-
-	using regvec_type = packed __attribute__ ((ext_vector_type(packed_per_thread)));
-	//using mfmaregvec_type = mfma_regvec<T,rt_layout,TILE_DIM0>;
 	using mfmaregvec_type = mfma_src;
 
 	mfmaregvec_type data[numRowTiles][numColTiles];
+	//add functions to access RowTiles and numColTiles
+	//add transform functions (col->row / row->col) 
+};
+
+//data structure for ACCumlator
+//mfma_sel chooses 16x16 or 32x32 acc structure
+//rowHeight, colWidth values represents how many block(s) of mfma_sel
+template <typename T, index_t rowHeight, index_t colWidth, typename mfma_inst_ ,typename rt_layout = layout::col>
+struct mfma_acctile {
+	using packed = typename packing<T>::packed;
+	using unpacked = typename packing<T>::unpacked;
+	static constexpr int numRowTiles   = rowHeight;
+	static constexpr int numColTiles   = colWidth;
+
+	using acc_type = typename mfma_inst_::ctype;
+	static constexpr int num_acc_ = mfma_inst_::num_elements_c; 
+
+	using tile_t = regtile<acc_type,1,num_acc_>;
+
+	tile_t accbuf[numColTiles][numRowTiles];
+	//define functions to access mfma_acc blocks
+	//define functions to access contiguos RowTiles[0,1,2,..]
+	//define functions to access contiguos ColTiles[0,1,2,..]
+	//define functions to convert acc_type -> dest datatype
+
 };
 
 }
 
-template<typename reg_layout=layout::row> using rv_fp16_mfma32x32x8 = MFMA::mfma_regvec<float16,32,8,reg_layout>;
+template<typename reg_layout=layout::row> using rv_fp16_mfma32x8 = MFMA::mfma_regvec<float16,32,8,reg_layout>;
+template<typename reg_layout=layout::row> using rv_fp16_mfma32x16 = MFMA::mfma_regvec<float16,32,16,reg_layout>;
+template<typename reg_layout=layout::row> using rv_fp16_mfma16x16 = MFMA::mfma_regvec<float16,16,16,reg_layout>;
+template<typename reg_layout=layout::row> using rv_fp16_mfma16x32 = MFMA::mfma_regvec<float16,16,32,reg_layout>;
 
-template<index_t height, index_t width,typename rt_layout=layout::row> using rt_fp16_mfma_32x32x8 = MFMA::mfma_regtile<float16, height, width,MFMA::mfma_f16_32x8_row,rt_layout>;
+template<index_t height, index_t width,typename rt_layout=layout::row> using rt_fp16_mfma_32x8 = MFMA::mfma_srctile<float16, height, width,MFMA::mfma_f16_32x8_row,rt_layout>;
+template<index_t height, index_t width,typename rt_layout=layout::row> using rt_fp16_mfma_32x16 = MFMA::mfma_srctile<float16, height, width,MFMA::mfma_f16_32x16_row,rt_layout>;
+template<index_t height, index_t width,typename rt_layout=layout::row> using rt_fp16_mfma_16x16 = MFMA::mfma_srctile<float16, height, width,MFMA::mfma_f16_16x16_row,rt_layout>;
+template<index_t height, index_t width,typename rt_layout=layout::row> using rt_fp16_mfma_16x32 = MFMA::mfma_srctile<float16, height, width,MFMA::mfma_f16_16x32_row,rt_layout>;
 
-template<index_t height=1, index_t width=1, typename rt_layout=layout::row> using rt_fp16_1x1  = rt_fp16_mfma_32x32x8<1,1,rt_layout>;
-template<index_t height=1, index_t width=2, typename rt_layout=layout::row> using rt_fp16_1x2  = rt_fp16_mfma_32x32x8<1,2,rt_layout>;
-template<index_t height=2, index_t width=1, typename rt_layout=layout::row> using rt_fp16_2x1  = rt_fp16_mfma_32x32x8<2,1,rt_layout>;
-template<index_t height=2, index_t width=2, typename rt_layout=layout::row> using rt_fp16_2x2  = rt_fp16_mfma_32x32x8<2,2,rt_layout>;
-template<index_t height=4, index_t width=1, typename rt_layout=layout::row> using rt_fp16_4x1  = rt_fp16_mfma_32x32x8<4,1,rt_layout>;
-template<index_t height=4, index_t width=2, typename rt_layout=layout::row> using rt_fp16_4x2  = rt_fp16_mfma_32x32x8<4,2,rt_layout>;
+template<index_t height=1, index_t width=1, typename rt_layout=layout::row> using rt_fp16_1x1_32x8  = rt_fp16_mfma_32x8<1,1,rt_layout>;
+template<index_t height=1, index_t width=2, typename rt_layout=layout::row> using rt_fp16_1x1_32x16  = rt_fp16_mfma_32x16<1,1,rt_layout>;
+template<index_t height=2, index_t width=1, typename rt_layout=layout::row> using rt_fp16_2x1_64x8  = rt_fp16_mfma_32x8<2,1,rt_layout>;
+template<index_t height=2, index_t width=2, typename rt_layout=layout::row> using rt_fp16_2x2_64x16  = rt_fp16_mfma_32x16<2,1,rt_layout>;
+template<index_t height=4, index_t width=1, typename rt_layout=layout::row> using rt_fp16_4x1_128x8  = rt_fp16_mfma_32x8<4,1,rt_layout>;
+template<index_t height=4, index_t width=2, typename rt_layout=layout::row> using rt_fp16_4x1_128x16  = rt_fp16_mfma_32x16<4,1,rt_layout>;
